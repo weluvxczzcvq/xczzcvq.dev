@@ -19,6 +19,18 @@ local ParryButtonPress = Remotes and Remotes:WaitForChild("ParryButtonPress", 60
 local ParryAttempt     = Remotes and Remotes:FindFirstChild("ParryAttempt")
 
 local harvester = Trove.new()
+local rng = Random.new()
+
+local CONFIG = {
+    decoyStrikesRequired = 2,
+    decoyWindowSeconds = 5,
+    sessionRotateMinSeconds = 300,
+    sessionRotateMaxSeconds = 900,
+    gaussianJitterMean = 0,
+    gaussianJitterStddev = 1.5,
+    harvestSweepInterval = 1,
+    harvestSweepMax = 8,
+}
 
 local State = {
     BAC_HASH = nil,
@@ -33,6 +45,8 @@ local State = {
     _sniffCount = 0,
     Trove = harvester,
 }
+
+local pendingHarvests = {}
 
 local function isUUID(s)
     return type(s) == "string" and #s == 36 and s:match("^%x+%-%x+%-%x+%-%x+%-%x+$")
@@ -50,6 +64,12 @@ end
 
 local function isKeyString(s)
     return type(s) == "string" and #s >= 8 and string.find(s, "TIME", 1, true) ~= nil
+end
+
+local function gaussian(mean, stddev)
+    local u1 = math.max(rng:NextNumber(), 1e-9)
+    local u2 = rng:NextNumber()
+    return mean + stddev * math.sqrt(-2 * math.log(u1)) * math.cos(2 * math.pi * u2)
 end
 
 local function recoverKey(cipher, ts_str)
@@ -74,9 +94,36 @@ local function whenReady(fn)
     if State.Ready then task.spawn(fn) else table.insert(State._waiters, fn) end
 end
 
+local function decoyCheck(hash, sid)
+    local key = tostring(hash) .. ":" .. tostring(sid)
+    local now = os.clock()
+    local entry = pendingHarvests[key]
+    if not entry or (now - entry.lastSeen) > CONFIG.decoyWindowSeconds then
+        pendingHarvests[key] = { lastSeen = now, count = 1 }
+        return false
+    end
+    entry.lastSeen = now
+    entry.count = entry.count + 1
+    if entry.count >= CONFIG.decoyStrikesRequired then
+        pendingHarvests[key] = nil
+        return true
+    end
+    return false
+end
+
+local function sweepDecoys()
+    local now = os.clock()
+    for k, v in pairs(pendingHarvests) do
+        if (now - v.lastSeen) > CONFIG.decoyWindowSeconds * 2 then
+            pendingHarvests[k] = nil
+        end
+    end
+end
+
 local function harvest(self, hash, sid, cipher)
     if State.Ready or State.Destroyed then return end
     if State._oursFire then return end
+    if not decoyCheck(hash, sid) then return end
     State._sniffCount += 1
 
     local sidChanged = isCandidateSID(sid) and State.SESSION_ID ~= nil and State.SESSION_ID ~= sid
@@ -115,11 +162,13 @@ local prevNamecall = hookmetamethod(game, "__namecall", function(self, ...)
     if typeof(self) ~= "Instance" then return prevNamecall(self, ...) end
 
     local isParryRemote = rawequal(self, ParryAttempt) or rawequal(self, ParryButtonPress)
+    if not isParryRemote then return prevNamecall(self, ...) end
+
     local ok, args = pcall(table.pack, ...)
     if ok then
         local a1, a2, a3 = args[1], args[2], args[3]
-        local looksLikeParry = isUUID(a1) and isCandidateSID(a2) and type(a3) == "string" and #a3 >= 4
-        if looksLikeParry and not State._oursFire and not State.Ready and (isParryRemote or true) then
+        if isUUID(a1) and isCandidateSID(a2) and type(a3) == "string" and #a3 >= 4
+            and not State._oursFire and not State.Ready then
             pcall(harvest, self, a1, a2, a3)
         end
     end
@@ -156,7 +205,7 @@ end
 
 harvester:Add(task.spawn(function()
     if not getconnections or not debug.getupvalue or not ParryButtonPress then return end
-    for _ = 1, 8 do
+    for _ = 1, CONFIG.harvestSweepMax do
         if State.Ready or State.Destroyed then break end
         local seen = {}
         local function absorb(s)
@@ -198,7 +247,7 @@ harvester:Add(task.spawn(function()
             fireWaiters()
             break
         end
-        task.wait(1)
+        task.wait(CONFIG.harvestSweepInterval)
     end
 end))
 
@@ -261,22 +310,49 @@ harvester:Add(task.spawn(function()
     end
 end))
 
+local function scheduleSessionRotation()
+    local wait = CONFIG.sessionRotateMinSeconds
+        + rng:NextNumber() * (CONFIG.sessionRotateMaxSeconds - CONFIG.sessionRotateMinSeconds)
+    task.delay(wait, function()
+        if State.Destroyed then return end
+        if State.SESSION_ID then
+            State.SESSION_ID = nil
+            State.XOR_KEY = nil
+            State.BAC_HASH = nil
+            State.Ready = false
+        end
+        scheduleSessionRotation()
+    end)
+end
+
 harvester:Add(function()
+    State.Destroyed = true
     State.BAC_HASH = nil
     State.SESSION_ID = nil
     State.XOR_KEY = nil
     State.Event = nil
     State.REMOTE_PATH = nil
     State.Ready = false
-    State.Destroyed = true
     table.clear(State._waiters)
+    table.clear(pendingHarvests)
     if env.ParryHarvester == State then
         env.ParryHarvester = nil
     end
 end)
 
+scheduleSessionRotation()
+
+harvester:Add(task.spawn(function()
+    while not State.Destroyed do
+        task.wait(CONFIG.decoyWindowSeconds)
+        if State.Destroyed then break end
+        sweepDecoys()
+    end
+end))
+
 State.whenReady = whenReady
 State.recoverKey = recoverKey
+State.gaussian = gaussian
 State.Destroy = function() harvester:Destroy() end
 
 env.ParryHarvester = State
