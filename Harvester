@@ -17,6 +17,7 @@ local env = typeof(getgenv) == "function" and getgenv() or _G
 local Remotes          = ReplicatedStorage:WaitForChild("Remotes", 60)
 local ParryButtonPress = Remotes and Remotes:WaitForChild("ParryButtonPress", 60)
 local ParryAttempt     = Remotes and Remotes:FindFirstChild("ParryAttempt")
+local ConfidenceParried = Remotes and Remotes:FindFirstChild("ConfidenceParried")
 
 local harvester = Trove.new()
 local rng = Random.new()
@@ -26,10 +27,9 @@ local CONFIG = {
     decoyWindowSeconds = 5,
     sessionRotateMinSeconds = 300,
     sessionRotateMaxSeconds = 900,
-    gaussianJitterMean = 0,
-    gaussianJitterStddev = 1.5,
     harvestSweepInterval = 1,
     harvestSweepMax = 8,
+    serverVelCacheTTL = 0.20,
 }
 
 local State = {
@@ -43,9 +43,13 @@ local State = {
     _waiters = {},
     _oursFire = false,
     _sniffCount = 0,
+    _parryAcks = 0,
+    _parryMisses = 0,
     Trove = harvester,
 }
 
+local serverVelCache = setmetatable({}, { __mode = "k" })
+local serverVelAt = setmetatable({}, { __mode = "k" })
 local pendingHarvests = {}
 
 local function isUUID(s)
@@ -64,12 +68,6 @@ end
 
 local function isKeyString(s)
     return type(s) == "string" and #s >= 8 and string.find(s, "TIME", 1, true) ~= nil
-end
-
-local function gaussian(mean, stddev)
-    local u1 = math.max(rng:NextNumber(), 1e-9)
-    local u2 = rng:NextNumber()
-    return mean + stddev * math.sqrt(-2 * math.log(u1)) * math.cos(2 * math.pi * u2)
 end
 
 local function recoverKey(cipher, ts_str)
@@ -310,6 +308,41 @@ harvester:Add(task.spawn(function()
     end
 end))
 
+if ConfidenceParried then
+    harvester:Connect(ConfidenceParried.OnClientEvent, function(ball)
+        if State.Destroyed then return end
+        if ball and serverVelCache[ball] ~= nil then
+            State._parryAcks = (State._parryAcks or 0) + 1
+        else
+            State._parryMisses = (State._parryMisses or 0) + 1
+        end
+    end)
+end
+
+harvester:Add(task.spawn(function()
+    local function findNetRemote()
+        for _, desc in ipairs(ReplicatedStorage:GetDescendants()) do
+            if desc:IsA("UnreliableRemoteEvent") then
+                local lower = desc.Name:lower()
+                if lower:find("replicateballposition") or (lower:find("ball") and lower:find("replicate")) then
+                    return desc
+                end
+            end
+        end
+        return nil
+    end
+    local remote = findNetRemote()
+    if remote then
+        harvester:Connect(remote.OnClientEvent, function(ball, vel)
+            if State.Destroyed then return end
+            if ball and typeof(vel) == "Vector3" then
+                serverVelCache[ball] = vel
+                serverVelAt[ball] = os.clock()
+            end
+        end)
+    end
+end))
+
 local function scheduleSessionRotation()
     local wait = CONFIG.sessionRotateMinSeconds
         + rng:NextNumber() * (CONFIG.sessionRotateMaxSeconds - CONFIG.sessionRotateMinSeconds)
@@ -325,6 +358,14 @@ local function scheduleSessionRotation()
     end)
 end
 
+harvester:Add(task.spawn(function()
+    while not State.Destroyed do
+        task.wait(CONFIG.decoyWindowSeconds)
+        if State.Destroyed then break end
+        sweepDecoys()
+    end
+end))
+
 harvester:Add(function()
     State.Destroyed = true
     State.BAC_HASH = nil
@@ -335,6 +376,8 @@ harvester:Add(function()
     State.Ready = false
     table.clear(State._waiters)
     table.clear(pendingHarvests)
+    table.clear(serverVelCache)
+    table.clear(serverVelAt)
     if env.ParryHarvester == State then
         env.ParryHarvester = nil
     end
@@ -342,17 +385,17 @@ end)
 
 scheduleSessionRotation()
 
-harvester:Add(task.spawn(function()
-    while not State.Destroyed do
-        task.wait(CONFIG.decoyWindowSeconds)
-        if State.Destroyed then break end
-        sweepDecoys()
-    end
-end))
-
 State.whenReady = whenReady
 State.recoverKey = recoverKey
-State.gaussian = gaussian
+State.getServerVelocity = function(ball)
+    if not ball or State.Destroyed then return nil end
+    local at = serverVelAt[ball]
+    if not at or (os.clock() - at) > CONFIG.serverVelCacheTTL then return nil end
+    return serverVelCache[ball]
+end
+State.getParryStats = function()
+    return State._parryAcks or 0, State._parryMisses or 0
+end
 State.Destroy = function() harvester:Destroy() end
 
 env.ParryHarvester = State
