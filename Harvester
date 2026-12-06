@@ -1,0 +1,269 @@
+local GetTroveSccess, Trove = pcall(function()
+    return loadstring(game:HttpGet("https://raw.githubusercontent.com/Sleitnick/RbxUtil/refs/heads/main/modules/trove/init.luau"))()
+end)
+if not GetTroveSuccess then
+    warn(`[Harvester] Trove loadstring failed: {Trove}`)
+    return
+end
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Players = game:GetService("Players")
+
+local LocalPlayer = Players.LocalPlayer
+
+local env = typeof(getgenv) == "function" and getgenv() or _G
+
+local Remotes          = ReplicatedStorage:WaitForChild("Remotes", 60)
+local ParryButtonPress = Remotes and Remotes:WaitForChild("ParryButtonPress", 60)
+local ParryAttempt     = Remotes and Remotes:FindFirstChild("ParryAttempt")
+
+local harvester = Trove.new()
+
+local State = {
+    BAC_HASH = nil,
+    SESSION_ID = nil,
+    REMOTE_PATH = nil,
+    Event = nil,
+    XOR_KEY = nil,
+    Ready = false,
+    _waiters = {},
+    _oursFire = false,
+    _sniffCount = 0,
+    Trove = harvester,
+}
+
+local function isUUID(s)
+    return type(s) == "string" and #s == 36 and s:match("^%x+%-%x+%-%x+%-%x+%-%x+$")
+end
+
+local function isCandidateSID(s)
+    return type(s) == "string" and #s >= 4 and #s <= 16 and s:match("^[%w_%-]+$")
+        and not s:match("^%d+$")
+        and s ~= "Base Sword" and s ~= "Single" and s ~= "RightHand" and s ~= "LeftHand"
+end
+
+local function isHex64(s)
+    return type(s) == "string" and #s == 64 and s:match("^%x+$")
+end
+
+local function isKeyString(s)
+    return type(s) == "string" and #s >= 8 and string.find(s, "TIME", 1, true) ~= nil
+end
+
+local function recoverKey(cipher, ts_str)
+    local key = {}
+    for j = 1, #ts_str do
+        key[j] = string.char(bit32.bxor(string.byte(cipher, j), (string.byte(ts_str, j) + j) % 256))
+    end
+    return table.concat(key)
+end
+
+local function fireWaiters()
+    if State.Ready then return end
+    if not (State.BAC_HASH and State.SESSION_ID and State.XOR_KEY and State.Event) then return end
+    State.Ready = true
+    local ws = State._waiters
+    State._waiters = {}
+    for _, fn in ipairs(ws) do task.spawn(fn) end
+end
+
+local function whenReady(fn)
+    if State.Ready then task.spawn(fn) else table.insert(State._waiters, fn) end
+end
+
+local function harvest(self, hash, sid, cipher)
+    if State.Ready then return end
+    if State._oursFire then return end
+    State._sniffCount += 1
+
+    local sidChanged = isCandidateSID(sid) and State.SESSION_ID ~= nil and State.SESSION_ID ~= sid
+    if sidChanged then
+        State.SESSION_ID = nil
+        State.XOR_KEY = nil
+        State.BAC_HASH = nil
+    end
+
+    if isUUID(hash) then State.BAC_HASH = hash end
+    if isCandidateSID(sid) then State.SESSION_ID = sid end
+
+    if type(cipher) == "string" and #cipher > 3 and cipher ~= string.rep("\0", #cipher) and not State.XOR_KEY then
+        local ts = tostring(math.floor(workspace:GetServerTimeNow() * 100))
+        local k = recoverKey(cipher, ts)
+        if k and #k >= 4 then State.XOR_KEY = k end
+    end
+
+    if typeof(self) == "Instance" and self:IsA("RemoteEvent") then
+        State.Event = self
+        if self.Name:match("^RE/%x+$") then
+            State.REMOTE_PATH = self.Name:gsub("^RE/", "")
+        end
+    elseif typeof(self) == "Instance" and self.Name:match("^RE/%x+$") then
+        State.REMOTE_PATH = self.Name:gsub("^RE/", "")
+        if not State.Event then State.Event = self end
+    end
+
+    fireWaiters()
+end
+
+local oldNamecall
+oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+    local method = getnamecallmethod()
+    if method ~= "FireServer" then return oldNamecall(self, ...) end
+    if typeof(self) ~= "Instance" then return oldNamecall(self, ...) end
+
+    local isParryRemote = rawequal(self, ParryAttempt) or rawequal(self, ParryButtonPress)
+    local ok, args = pcall(table.pack, ...)
+    if ok then
+        local a1, a2, a3 = args[1], args[2], args[3]
+        local looksLikeParry = isUUID(a1) and isCandidateSID(a2) and type(a3) == "string" and #a3 >= 4
+        if looksLikeParry and not State._oursFire and not State.Ready and (isParryRemote or true) then
+            pcall(harvest, self, a1, a2, a3)
+        end
+    end
+    return oldNamecall(self, ...)
+end)
+
+local originalNamecall = oldNamecall
+harvester:Add(function()
+    if hookmetamethod then
+        hookmetamethod(game, "__namecall", originalNamecall)
+    end
+end)
+
+if ParryAttempt then
+    pcall(function()
+        local raw = ParryAttempt.FireServer
+        local hooked
+        hooked = hookfunction(raw, function(self, ...)
+            if rawequal(self, ParryAttempt) and not State._oursFire then
+                local args = table.pack(...)
+                local a1, a2, a3 = args[1], args[2], args[3]
+                if isUUID(a1) and isCandidateSID(a2) and type(a3) == "string" and #a3 >= 4 then
+                    if not State.Ready then
+                        pcall(harvest, self, a1, a2, a3)
+                    end
+                end
+            end
+            return hooked(self, ...)
+        end)
+        harvester:Add(function()
+            if hookfunction then
+                hookfunction(hooked, raw)
+            end
+        end)
+    end)
+end
+
+harvester:Add(task.spawn(function()
+    if not getconnections or not debug.getupvalue or not ParryButtonPress then return end
+    for _ = 1, 8 do
+        if State.Ready then break end
+        local seen = {}
+        local function absorb(s)
+            if not State.BAC_HASH and isUUID(s) then State.BAC_HASH = s end
+            if not State.SESSION_ID and isCandidateSID(s) then State.SESSION_ID = s end
+            if not State.XOR_KEY and isKeyString(s) then State.XOR_KEY = s end
+            if not State.REMOTE_PATH and isHex64(s) then State.REMOTE_PATH = s end
+        end
+        local function walk(fn, depth)
+            if type(fn) ~= "function" or depth > 12 or seen[fn] then return end
+            seen[fn] = true
+            for i = 1, 300 do
+                local ok, _, uv = pcall(debug.getupvalue, fn, i)
+                if not ok or uv == nil then break end
+                if type(uv) == "string" then absorb(uv)
+                elseif type(uv) == "table" then
+                    if not seen[uv] then
+                        seen[uv] = true
+                        for _, v in pairs(uv) do
+                            if type(v) == "string" then absorb(v) end
+                        end
+                    end
+                elseif type(uv) == "function" then walk(uv, depth + 1)
+                elseif typeof(uv) == "Instance" and uv:IsA("RemoteEvent") then
+                    if not State.Event and uv.Name:match("^RE/%x+$") then
+                        State.Event = uv
+                        State.REMOTE_PATH = uv.Name:gsub("^RE/", "")
+                    end
+                end
+            end
+        end
+        local ok, conns = pcall(getconnections, ParryButtonPress.Event)
+        if ok and conns then
+            for _, c in ipairs(conns) do
+                if c.Function then walk(c.Function, 0) end
+            end
+        end
+        if State.BAC_HASH and State.SESSION_ID and State.XOR_KEY and State.Event then
+            fireWaiters()
+            break
+        end
+        task.wait(1)
+    end
+end))
+
+harvester:Add(task.spawn(function()
+    task.wait()
+    if not State.BAC_HASH and type(_G.BAC_HASH) == "string" and isUUID(_G.BAC_HASH) then
+        State.BAC_HASH = _G.BAC_HASH
+        fireWaiters()
+    end
+    for _ = 1, 20 do
+        if State.BAC_HASH then break end
+        task.wait(0.1)
+        if type(_G.BAC_HASH) == "string" and isUUID(_G.BAC_HASH) then
+            State.BAC_HASH = _G.BAC_HASH
+            fireWaiters()
+            break
+        end
+    end
+end))
+
+harvester:Add(task.spawn(function()
+    if State.Ready or not getconnections or not ParryAttempt then return end
+    local ok, conns = pcall(getconnections, ParryAttempt.OnClientEvent)
+    if not ok or not conns then return end
+    for _, c in ipairs(conns) do
+        if c.Function then
+            local seen = {}
+            local function walk(fn, depth)
+                if type(fn) ~= "function" or depth > 10 or seen[fn] then return end
+                seen[fn] = true
+                for i = 1, 200 do
+                    local ok2, _, uv = pcall(debug.getupvalue, fn, i)
+                    if not ok2 or uv == nil then break end
+                    if type(uv) == "string" then
+                        if not State.BAC_HASH and isUUID(uv) then State.BAC_HASH = uv end
+                        if not State.SESSION_ID and isCandidateSID(uv) then State.SESSION_ID = uv end
+                        if not State.XOR_KEY and isKeyString(uv) then State.XOR_KEY = uv end
+                        if not State.REMOTE_PATH and isHex64(uv) then State.REMOTE_PATH = uv end
+                    elseif type(uv) == "table" then
+                        for _, v in pairs(uv) do
+                            if type(v) == "string" then
+                                if not State.BAC_HASH and isUUID(v) then State.BAC_HASH = v end
+                                if not State.SESSION_ID and isCandidateSID(v) then State.SESSION_ID = v end
+                                if not State.XOR_KEY and isKeyString(v) then State.XOR_KEY = v end
+                            end
+                        end
+                    elseif type(uv) == "function" then
+                        walk(uv, depth + 1)
+                    end
+                end
+            end
+            walk(c.Function, 0)
+        end
+        if State.BAC_HASH and State.SESSION_ID and State.XOR_KEY then break end
+    end
+    if not State.Event then State.Event = ParryAttempt end
+    if State.BAC_HASH and State.SESSION_ID and State.XOR_KEY and State.Event then
+        fireWaiters()
+    end
+end))
+
+State.whenReady = whenReady
+State.recoverKey = recoverKey
+State.Destroy = function() harvester:Destroy() end
+
+env.ParryHarvester = State
+
+return State
