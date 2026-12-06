@@ -30,6 +30,7 @@ local CONFIG = {
     harvestSweepInterval = 1,
     harvestSweepMax = 8,
     serverVelCacheTTL = 0.20,
+    capturedArg3TTL = 10.0,
 }
 
 local State = {
@@ -45,6 +46,8 @@ local State = {
     _sniffCount = 0,
     _parryAcks = 0,
     _parryMisses = 0,
+    _capturedArg3 = nil,
+    _capturedArg3At = 0,
     Trove = harvester,
 }
 
@@ -76,6 +79,13 @@ local function recoverKey(cipher, ts_str)
         key[j] = string.char(bit32.bxor(string.byte(cipher, j), (string.byte(ts_str, j) + j) % 256))
     end
     return table.concat(key)
+end
+
+local function isDecoyHash(hash)
+    if not hash or typeof(hash) ~= "string" then return false end
+    if type(_G.BAC_FAKE_1) == "string" and hash == _G.BAC_FAKE_1 then return true end
+    if type(_G.BAC_FAKE_2) == "string" and hash == _G.BAC_FAKE_2 then return true end
+    return false
 end
 
 local function fireWaiters()
@@ -121,6 +131,7 @@ end
 local function harvest(self, hash, sid, cipher)
     if State.Ready or State.Destroyed then return end
     if State._oursFire then return end
+    if isDecoyHash(hash) then return end
     if not decoyCheck(hash, sid) then return end
     State._sniffCount += 1
 
@@ -129,15 +140,21 @@ local function harvest(self, hash, sid, cipher)
         State.SESSION_ID = nil
         State.XOR_KEY = nil
         State.BAC_HASH = nil
+        State._capturedArg3 = nil
+        State._capturedArg3At = 0
     end
 
     if isUUID(hash) then State.BAC_HASH = hash end
     if isCandidateSID(sid) then State.SESSION_ID = sid end
 
-    if type(cipher) == "string" and #cipher > 3 and cipher ~= string.rep("\0", #cipher) and not State.XOR_KEY then
-        local ts = tostring(math.floor(workspace:GetServerTimeNow() * 100))
-        local k = recoverKey(cipher, ts)
-        if k and #k >= 4 then State.XOR_KEY = k end
+    if type(cipher) == "string" and #cipher > 3 and cipher ~= string.rep("\0", #cipher) then
+        State._capturedArg3 = cipher
+        State._capturedArg3At = os.clock()
+        if not State.XOR_KEY then
+            local ts = tostring(math.floor(workspace:GetServerTimeNow() * 100))
+            local k = recoverKey(cipher, ts)
+            if k and #k >= 4 then State.XOR_KEY = k end
+        end
     end
 
     if typeof(self) == "Instance" and self:IsA("RemoteEvent") then
@@ -192,6 +209,9 @@ if ParryAttempt then
                 if isUUID(a1) and isCandidateSID(a2) and type(a3) == "string" and #a3 >= 4 then
                     if not State.Ready then
                         pcall(harvest, self, a1, a2, a3)
+                    elseif type(a3) == "string" and #a3 >= 4 then
+                        State._capturedArg3 = a3
+                        State._capturedArg3At = os.clock()
                     end
                 end
             end
@@ -207,7 +227,7 @@ harvester:Add(task.spawn(function()
         if State.Ready or State.Destroyed then break end
         local seen = {}
         local function absorb(s)
-            if not State.BAC_HASH and isUUID(s) then State.BAC_HASH = s end
+            if not State.BAC_HASH and isUUID(s) and not isDecoyHash(s) then State.BAC_HASH = s end
             if not State.SESSION_ID and isCandidateSID(s) then State.SESSION_ID = s end
             if not State.XOR_KEY and isKeyString(s) then State.XOR_KEY = s end
             if not State.REMOTE_PATH and isHex64(s) then State.REMOTE_PATH = s end
@@ -252,14 +272,14 @@ end))
 harvester:Add(task.spawn(function()
     task.wait()
     if State.Destroyed then return end
-    if not State.BAC_HASH and type(_G.BAC_HASH) == "string" and isUUID(_G.BAC_HASH) then
+    if not State.BAC_HASH and type(_G.BAC_HASH) == "string" and isUUID(_G.BAC_HASH) and not isDecoyHash(_G.BAC_HASH) then
         State.BAC_HASH = _G.BAC_HASH
         fireWaiters()
     end
     for _ = 1, 20 do
         if State.BAC_HASH or State.Destroyed then break end
         task.wait(0.1)
-        if type(_G.BAC_HASH) == "string" and isUUID(_G.BAC_HASH) then
+        if type(_G.BAC_HASH) == "string" and isUUID(_G.BAC_HASH) and not isDecoyHash(_G.BAC_HASH) then
             State.BAC_HASH = _G.BAC_HASH
             fireWaiters()
             break
@@ -281,14 +301,14 @@ harvester:Add(task.spawn(function()
                     local ok2, _, uv = pcall(debug.getupvalue, fn, i)
                     if not ok2 or uv == nil then break end
                     if type(uv) == "string" then
-                        if not State.BAC_HASH and isUUID(uv) then State.BAC_HASH = uv end
+                        if not State.BAC_HASH and isUUID(uv) and not isDecoyHash(uv) then State.BAC_HASH = uv end
                         if not State.SESSION_ID and isCandidateSID(uv) then State.SESSION_ID = uv end
                         if not State.XOR_KEY and isKeyString(uv) then State.XOR_KEY = uv end
                         if not State.REMOTE_PATH and isHex64(uv) then State.REMOTE_PATH = uv end
                     elseif type(uv) == "table" then
                         for _, v in pairs(uv) do
                             if type(v) == "string" then
-                                if not State.BAC_HASH and isUUID(v) then State.BAC_HASH = v end
+                                if not State.BAC_HASH and isUUID(v) and not isDecoyHash(v) then State.BAC_HASH = v end
                                 if not State.SESSION_ID and isCandidateSID(v) then State.SESSION_ID = v end
                                 if not State.XOR_KEY and isKeyString(v) then State.XOR_KEY = v end
                             end
@@ -352,6 +372,8 @@ local function scheduleSessionRotation()
             State.SESSION_ID = nil
             State.XOR_KEY = nil
             State.BAC_HASH = nil
+            State._capturedArg3 = nil
+            State._capturedArg3At = 0
             State.Ready = false
         end
         scheduleSessionRotation()
@@ -374,6 +396,8 @@ harvester:Add(function()
     State.Event = nil
     State.REMOTE_PATH = nil
     State.Ready = false
+    State._capturedArg3 = nil
+    State._capturedArg3At = 0
     table.clear(State._waiters)
     table.clear(pendingHarvests)
     table.clear(serverVelCache)
@@ -387,11 +411,17 @@ scheduleSessionRotation()
 
 State.whenReady = whenReady
 State.recoverKey = recoverKey
+State.isDecoyHash = isDecoyHash
 State.getServerVelocity = function(ball)
     if not ball or State.Destroyed then return nil end
     local at = serverVelAt[ball]
     if not at or (os.clock() - at) > CONFIG.serverVelCacheTTL then return nil end
     return serverVelCache[ball]
+end
+State.getCapturedArg3 = function()
+    if State.Destroyed or not State._capturedArg3 then return nil end
+    if (os.clock() - State._capturedArg3At) > CONFIG.capturedArg3TTL then return nil end
+    return State._capturedArg3
 end
 State.getParryStats = function()
     return State._parryAcks or 0, State._parryMisses or 0
