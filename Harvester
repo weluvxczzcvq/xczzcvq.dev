@@ -1,6 +1,7 @@
-local GetTroveSccess, Trove = pcall(function()
+local GetTroveSuccess, Trove = pcall(function()
     return loadstring(game:HttpGet("https://raw.githubusercontent.com/Sleitnick/RbxUtil/refs/heads/main/modules/trove/init.luau"))()
 end)
+
 if not GetTroveSuccess then
     warn(`[Harvester] Trove loadstring failed: {Trove}`)
     return
@@ -26,6 +27,7 @@ local State = {
     Event = nil,
     XOR_KEY = nil,
     Ready = false,
+    Destroyed = false,
     _waiters = {},
     _oursFire = false,
     _sniffCount = 0,
@@ -59,7 +61,7 @@ local function recoverKey(cipher, ts_str)
 end
 
 local function fireWaiters()
-    if State.Ready then return end
+    if State.Ready or State.Destroyed then return end
     if not (State.BAC_HASH and State.SESSION_ID and State.XOR_KEY and State.Event) then return end
     State.Ready = true
     local ws = State._waiters
@@ -68,11 +70,12 @@ local function fireWaiters()
 end
 
 local function whenReady(fn)
+    if State.Destroyed then return end
     if State.Ready then task.spawn(fn) else table.insert(State._waiters, fn) end
 end
 
 local function harvest(self, hash, sid, cipher)
-    if State.Ready then return end
+    if State.Ready or State.Destroyed then return end
     if State._oursFire then return end
     State._sniffCount += 1
 
@@ -105,11 +108,11 @@ local function harvest(self, hash, sid, cipher)
     fireWaiters()
 end
 
-local oldNamecall
-oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+local prevNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+    if State.Destroyed then return prevNamecall(self, ...) end
     local method = getnamecallmethod()
-    if method ~= "FireServer" then return oldNamecall(self, ...) end
-    if typeof(self) ~= "Instance" then return oldNamecall(self, ...) end
+    if method ~= "FireServer" then return prevNamecall(self, ...) end
+    if typeof(self) ~= "Instance" then return prevNamecall(self, ...) end
 
     local isParryRemote = rawequal(self, ParryAttempt) or rawequal(self, ParryButtonPress)
     local ok, args = pcall(table.pack, ...)
@@ -120,22 +123,23 @@ oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
             pcall(harvest, self, a1, a2, a3)
         end
     end
-    return oldNamecall(self, ...)
+    return prevNamecall(self, ...)
 end)
 
-local originalNamecall = oldNamecall
 harvester:Add(function()
-    if hookmetamethod then
-        hookmetamethod(game, "__namecall", originalNamecall)
+    State.Destroyed = true
+    if hookmetamethod and prevNamecall then
+        pcall(hookmetamethod, game, "__namecall", prevNamecall)
     end
 end)
 
 if ParryAttempt then
     pcall(function()
         local raw = ParryAttempt.FireServer
-        local hooked
-        hooked = hookfunction(raw, function(self, ...)
-            if rawequal(self, ParryAttempt) and not State._oursFire then
+        local alive = true
+        hookfunction(raw, function(self, ...)
+            if not alive then return raw(self, ...) end
+            if rawequal(self, ParryAttempt) and not State._oursFire and not State.Destroyed then
                 local args = table.pack(...)
                 local a1, a2, a3 = args[1], args[2], args[3]
                 if isUUID(a1) and isCandidateSID(a2) and type(a3) == "string" and #a3 >= 4 then
@@ -144,20 +148,16 @@ if ParryAttempt then
                     end
                 end
             end
-            return hooked(self, ...)
+            return raw(self, ...)
         end)
-        harvester:Add(function()
-            if hookfunction then
-                hookfunction(hooked, raw)
-            end
-        end)
+        harvester:Add(function() alive = false end)
     end)
 end
 
 harvester:Add(task.spawn(function()
     if not getconnections or not debug.getupvalue or not ParryButtonPress then return end
     for _ = 1, 8 do
-        if State.Ready then break end
+        if State.Ready or State.Destroyed then break end
         local seen = {}
         local function absorb(s)
             if not State.BAC_HASH and isUUID(s) then State.BAC_HASH = s end
@@ -204,12 +204,13 @@ end))
 
 harvester:Add(task.spawn(function()
     task.wait()
+    if State.Destroyed then return end
     if not State.BAC_HASH and type(_G.BAC_HASH) == "string" and isUUID(_G.BAC_HASH) then
         State.BAC_HASH = _G.BAC_HASH
         fireWaiters()
     end
     for _ = 1, 20 do
-        if State.BAC_HASH then break end
+        if State.BAC_HASH or State.Destroyed then break end
         task.wait(0.1)
         if type(_G.BAC_HASH) == "string" and isUUID(_G.BAC_HASH) then
             State.BAC_HASH = _G.BAC_HASH
@@ -220,7 +221,7 @@ harvester:Add(task.spawn(function()
 end))
 
 harvester:Add(task.spawn(function()
-    if State.Ready or not getconnections or not ParryAttempt then return end
+    if State.Ready or State.Destroyed or not getconnections or not ParryAttempt then return end
     local ok, conns = pcall(getconnections, ParryAttempt.OnClientEvent)
     if not ok or not conns then return end
     for _, c in ipairs(conns) do
@@ -259,6 +260,20 @@ harvester:Add(task.spawn(function()
         fireWaiters()
     end
 end))
+
+harvester:Add(function()
+    State.BAC_HASH = nil
+    State.SESSION_ID = nil
+    State.XOR_KEY = nil
+    State.Event = nil
+    State.REMOTE_PATH = nil
+    State.Ready = false
+    State.Destroyed = true
+    table.clear(State._waiters)
+    if env.ParryHarvester == State then
+        env.ParryHarvester = nil
+    end
+end)
 
 State.whenReady = whenReady
 State.recoverKey = recoverKey
