@@ -10,8 +10,8 @@ local Players           = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local LocalPlayer       = Players.LocalPlayer
 
-local Remotes           = ReplicatedStorage:WaitForChild("Remotes", 60)
-local ParryAttempt      = Remotes and Remotes:FindFirstChild("ParryAttempt")
+local Remotes           = ReplicatedStorage:WaitForChild("Remotes")
+local ParryAttempt      = Remotes and Remotes:WaitForChild("ParryAttempt", 60)
 
 local serverVelCache = setmetatable({}, { __mode = "k" })
 local serverVelAt    = setmetatable({}, { __mode = "k" })
@@ -83,8 +83,6 @@ end
 local function isKeyString(s) 
     if type(s) ~= "string" or #s < 8 or #s > 64 then return false end
     if s == "PLAYTIME AWARDS" or string.find(s, "Settings", 1, true) then return false end
-    -- A real XOR key is usually high-entropy (random bytes). 
-    -- Filter out sentences by requiring some non-printable characters or mixing cases/numbers.
     local hasNonPrintable = false
     for i = 1, #s do
         local byte = string.byte(s, i)
@@ -109,7 +107,7 @@ local function extractViaGC()
             local okGz, vGz = pcall(rawget, obj, "gz")
             local okB, vB = pcall(rawget, obj, "b")
             if okP and okGz and okB and vP and vGz and vB then
-                State._PRY = obj
+                pcall(function() State._PRY = obj end)
             end
             
             for k, v in pairs(obj) do
