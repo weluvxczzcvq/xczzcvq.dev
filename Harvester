@@ -1,3 +1,4 @@
+local env = typeof(getgenv) == "function" and getgenv() or _G
 if env.ParryHarvester then
     if not env.ParryHarvester.Destroyed and env.ParryHarvester.Destroy then
         print("[Thomazz] Cleaning up old harvester")
@@ -8,8 +9,6 @@ end
 local Players           = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local LocalPlayer       = Players.LocalPlayer
-
-local env = typeof(getgenv) == "function" and getgenv() or _G
 
 local Remotes           = ReplicatedStorage:WaitForChild("Remotes", 60)
 local ParryAttempt      = Remotes and Remotes:FindFirstChild("ParryAttempt")
