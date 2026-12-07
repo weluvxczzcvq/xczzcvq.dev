@@ -1,3 +1,10 @@
+if env.ParryHarvester then
+    if not env.ParryHarvester.Destroyed and env.ParryHarvester.Destroy then
+        print("[Thomazz] Cleaning up old harvester")
+        env.ParryHarvester.Destroy()
+    end
+end
+
 local Players           = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local LocalPlayer       = Players.LocalPlayer
