@@ -1,302 +1,197 @@
 local Players           = game:GetService("Players")
-local RunService        = game:GetService("RunService")
-local UserInputService  = game:GetService("UserInputService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local LocalPlayer       = Players.LocalPlayer
 
-local LocalPlayer = Players.LocalPlayer
-local localNameLower = string.lower(LocalPlayer.Name)
-local Camera      = workspace.CurrentCamera
-local rng = Random.new()
+local env = typeof(getgenv) == "function" and getgenv() or _G
 
-local Remotes          = ReplicatedStorage:WaitForChild("Remotes", 60)
-local ParryButtonPress = Remotes and Remotes:WaitForChild("ParryButtonPress", 60)
-local ParryAttempt     = Remotes and Remotes:FindFirstChild("ParryAttempt")
+local Remotes           = ReplicatedStorage:WaitForChild("Remotes", 60)
+local ParryAttempt      = Remotes and Remotes:FindFirstChild("ParryAttempt")
 
-local lastWarnAt = {}
-local function warnThrottled(key, message, interval)
-    local now = os.clock()
-    local last = lastWarnAt[key]
-    if last and now - last < (interval or 5) then return end
-    lastWarnAt[key] = now
-    warn("[parry] " .. message)
-end
-
-local function clamp(v, lo, hi)
-    if v ~= v then return lo end
-    if v < lo then return lo end
-    if v > hi then return hi end
-    return v
-end
-
-local env = nil
-if typeof(getgenv) == "function" then env = getgenv() else env = {} end
-
-local balls = workspace:WaitForChild("Balls", 10)
-if not balls then
-    warn("[parry] FAILED: workspace.Balls not found after 10s")
-    return
-end
-
-local State = {
-    BAC_HASH = nil, SESSION_ID = nil, REMOTE_PATH = nil, Event = nil, XOR_KEY = nil,
-    Ready = false, _waiters = {}, _oursFire = false, _sniffCount = 0,
-    _pendingKeySwap = nil,
-}
 local serverVelCache = setmetatable({}, { __mode = "k" })
 local serverVelAt    = setmetatable({}, { __mode = "k" })
 
-local function fireWaiters()
-    if State.Ready then return end
-    if not (State.BAC_HASH and State.SESSION_ID and State.XOR_KEY and State.Event) then return end
-    State.Ready = true
-    local ws = State._waiters; State._waiters = {}
-    for _, fn in ipairs(ws) do task.spawn(fn) end
-    print(("[parry] READY sid=%s hash=%s... path=%s... key=%dB"):format(State.SESSION_ID, State.BAC_HASH:sub(1,8), (State.REMOTE_PATH or "?"):sub(1,12), #State.XOR_KEY))
-end
-local function whenReady(fn) if State.Ready then task.spawn(fn) else table.insert(State._waiters, fn) end end
-local function isUUID(s) return type(s) == "string" and #s == 36 and s:match("^%x+%-%x+%-%x+%-%x+%-%x+$") end
-local function isCandidateSID(s) return type(s) == "string" and #s >= 4 and #s <= 16 and s:match("^[%w_%-]+$") and not s:match("^%d+$") and s ~= "Base Sword" and s ~= "Single" and s ~= "RightHand" and s ~= "LeftHand" end
-local function isHex64(s) return type(s) == "string" and #s == 64 and s:match("^%x+$") end
-local function isKeyString(s) return type(s) == "string" and #s >= 8 and string.find(s, "TIME", 1, true) ~= nil end
+local Signals = {
+    ReadyChanged = {}, HashChanged = {}, SIDChanged = {}, KeyChanged = {},
+    EventChanged = {}, PathChanged = {}, AllChanged = {},
+}
 
-local arg3RetryIdx = 1
-local function encodeArg3(key, jitterTicks)
-    local ticks = math.floor(workspace:GetServerTimeNow() * 100) + (jitterTicks or 0)
-    local ts = tostring(ticks)
-    local klen = #key
-    local out = {}
-    for j = 1, #ts do
-        out[j] = string.char(bit32.bxor((string.byte(ts, j) + j) % 256, string.byte(key, (j - 1) % klen + 1)))
+local State = {
+    BAC_HASH = nil, SESSION_ID = nil, REMOTE_PATH = nil, Event = nil, XOR_KEY = nil,
+    Ready = false, Destroyed = false, _waiters = {}, _oursFire = false, _sniffCount = 0,
+    _pendingKeySwap = nil, _PRY = nil,
+}
+
+local function emit(signalList, name, oldValue, newValue)
+    local list = Signals[signalList]
+    if not list then return end
+    for i = #list, 1, -1 do
+        local sub = list[i]
+        if sub and sub.alive then pcall(sub.fn, newValue, oldValue, name, State) else table.remove(list, i) end
     end
-    return table.concat(out)
+    local allList = Signals.AllChanged
+    for i = #allList, 1, -1 do
+        local sub = allList[i]
+        if sub and sub.alive then pcall(sub.fn, name, newValue, oldValue, State) else table.remove(allList, i) end
+    end
 end
-local function recoverKey(cipher, ts_str)
-    local key = {}
-    for j = 1, #ts_str do
-        key[j] = string.char(bit32.bxor(string.byte(cipher, j), (string.byte(ts_str, j) + j) % 256))
-    end
-    return table.concat(key)
+
+local function subscribe(signalList, fn)
+    if State.Destroyed or type(fn) ~= "function" then return function() end end
+    local list = Signals[signalList]
+    if not list then return function() end end
+    local sub = { fn = fn, alive = true }
+    list[#list + 1] = sub
+    return function() sub.alive = false end
 end
-local function harvest(self, hash, sid, cipher)
-    if State.Ready then return end
-    if State._oursFire then return end
-    State._sniffCount += 1
-    local sidChanged = isCandidateSID(sid) and State.SESSION_ID ~= nil and State.SESSION_ID ~= sid
-    if sidChanged then State.SESSION_ID = nil; State.XOR_KEY = nil; State.BAC_HASH = nil end
-    if isUUID(hash) then State.BAC_HASH = hash end
-    if isCandidateSID(sid) then State.SESSION_ID = sid end
-    if type(cipher) == "string" and #cipher > 3 and cipher ~= string.rep("\0", #cipher) and not State.XOR_KEY then
-        local ts = tostring(math.floor(workspace:GetServerTimeNow() * 100))
-        local k = recoverKey(cipher, ts)
-        if k and #k >= 4 then State.XOR_KEY = k end
+
+local function setField(field, signalList, value)
+    local old = State[field]
+    if old == value then return false end
+    State[field] = value
+    emit(signalList, field, old, value)
+    return true
+end
+
+local function fireWaiters()
+    if State.Ready or State.Destroyed then return end
+    if not (State.BAC_HASH and State.SESSION_ID and State.XOR_KEY and State.Event) then return end
+    setField("Ready", "ReadyChanged", true)
+    local ws = State._waiters; State._waiters = {}
+    for _, fn in ipairs(ws) do pcall(task.spawn, fn) end
+end
+
+local function isUUID(s) 
+    return type(s) == "string" and #s == 36 and s:match("^%x+%-%x+%-%x+%-%x+%-%x+$") 
+end
+
+local function isCandidateSID(s) 
+    if type(s) ~= "string" or #s < 4 or #s > 16 or not s:match("^[%w_%-]+$") or s:match("^%d+$") then return false end
+    if s == "Base Sword" or s == "Single" or s == "RightHand" or s == "LeftHand" or s == "Settings" then return false end
+    return true
+end
+
+local function isHex64(s) 
+    return type(s) == "string" and #s == 64 and s:match("^%x+$") 
+end
+
+local function isKeyString(s) 
+    if type(s) ~= "string" or #s < 8 or #s > 64 then return false end
+    if s == "PLAYTIME AWARDS" or string.find(s, "Settings", 1, true) then return false end
+    -- A real XOR key is usually high-entropy (random bytes). 
+    -- Filter out sentences by requiring some non-printable characters or mixing cases/numbers.
+    local hasNonPrintable = false
+    for i = 1, #s do
+        local byte = string.byte(s, i)
+        if byte < 32 or byte > 126 then
+            hasNonPrintable = true
+            break
+        end
     end
-    if typeof(self) == "Instance" and self:IsA("RemoteEvent") then
-        State.Event = self
-        if self.Name:match("^RE/%x+$") then State.REMOTE_PATH = self.Name:gsub("^RE/", "") end
-    elseif typeof(self) == "Instance" and self.Name:match("^RE/%x+$") then
-        State.REMOTE_PATH = self.Name:gsub("^RE/", "")
-        if not State.Event then State.Event = self end
+    return hasNonPrintable or string.find(s, "TIME", 1, true) ~= nil
+end
+
+local function extractViaGC()
+    if not getgc then return end
+    local seen = {}
+    local function walk(obj, depth)
+        if type(obj) ~= "table" and type(obj) ~= "function" then return end
+        if depth > 8 or seen[obj] then return end
+        seen[obj] = true
+        
+        if type(obj) == "table" then
+            local okP, vP = pcall(rawget, obj, "P")
+            local okGz, vGz = pcall(rawget, obj, "gz")
+            local okB, vB = pcall(rawget, obj, "b")
+            if okP and okGz and okB and vP and vGz and vB then
+                State._PRY = obj
+            end
+            
+            for k, v in pairs(obj) do
+                if type(v) == "string" then
+                    if not State.BAC_HASH and isUUID(v) and v ~= _G.BAC_FAKE_1 and v ~= _G.BAC_FAKE_2 then setField("BAC_HASH", "HashChanged", v) end
+                    if not State.SESSION_ID and isCandidateSID(v) then setField("SESSION_ID", "SIDChanged", v) end
+                    if not State.XOR_KEY and isKeyString(v) then setField("XOR_KEY", "KeyChanged", v) end
+                elseif type(v) == "table" or type(v) == "function" then
+                    walk(v, depth + 1)
+                end
+            end
+        elseif type(obj) == "function" then
+            for i = 1, 50 do
+                local ok, _, uv = pcall(debug.getupvalue, obj, i)
+                if not ok or uv == nil then break end
+                if type(uv) == "string" then
+                    if not State.BAC_HASH and isUUID(uv) and uv ~= _G.BAC_FAKE_1 and uv ~= _G.BAC_FAKE_2 then setField("BAC_HASH", "HashChanged", uv) end
+                    if not State.SESSION_ID and isCandidateSID(uv) then setField("SESSION_ID", "SIDChanged", uv) end
+                    if not State.XOR_KEY and isKeyString(uv) then setField("XOR_KEY", "KeyChanged", uv) end
+                end
+            end
+        end
     end
+    
+    local gc = getgc(true)
+    for _, obj in ipairs(gc) do
+        pcall(walk, obj, 0)
+        if State.BAC_HASH and State.XOR_KEY and State.SESSION_ID then break end
+    end
+end
+
+local function initHarvester()
+    if type(_G.BAC_HASH) == "string" and isUUID(_G.BAC_HASH) and _G.BAC_HASH ~= _G.BAC_FAKE_1 and _G.BAC_HASH ~= _G.BAC_FAKE_2 then
+        setField("BAC_HASH", "HashChanged", _G.BAC_HASH)
+    end
+
+    extractViaGC()
+
+    if not State.BAC_HASH or not State.SESSION_ID or not State.XOR_KEY then
+        task.spawn(function()
+            for _ = 1, 60 do
+                task.wait(0.5)
+                if State.Destroyed then break end
+                if State.BAC_HASH and State.SESSION_ID and State.XOR_KEY then break end
+                if type(_G.BAC_HASH) == "string" then
+                    setField("BAC_HASH", "HashChanged", _G.BAC_HASH)
+                end
+                extractViaGC()
+            end
+            fireWaiters()
+        end)
+    end
+
+    if ParryAttempt then
+        setField("Event", "EventChanged", ParryAttempt)
+    end
+
     fireWaiters()
 end
 
-task.spawn(function()
-    task.wait()
-    if not State.BAC_HASH and type(_G.BAC_HASH) == "string" and isUUID(_G.BAC_HASH) then
-        State.BAC_HASH = _G.BAC_HASH
-        fireWaiters()
-    end
-    for _ = 1, 20 do
-        if State.BAC_HASH then break end
-        task.wait(0.1)
-        if type(_G.BAC_HASH) == "string" and isUUID(_G.BAC_HASH) then
-            State.BAC_HASH = _G.BAC_HASH
-            fireWaiters()
-            break
-        end
-    end
-end)
+initHarvester()
 
-local oldNamecall
-oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
-    local method = getnamecallmethod()
-    if method ~= "FireServer" then return oldNamecall(self, ...) end
-    if typeof(self) == "Instance" then
-        local isParryRemote = rawequal(self, ParryAttempt) or rawequal(self, ParryButtonPress)
-        local ok, args = pcall(table.pack, ...)
-        if ok then
-            local a1, a2, a3 = args[1], args[2], args[3]
-            local looksLikeParry = isUUID(a1) and isCandidateSID(a2) and type(a3) == "string" and #a3 >= 4
-            if looksLikeParry and (isParryRemote or not State._oursFire) then
-                if not State._oursFire and not State.Ready then
-                    pcall(harvest, self, a1, a2, a3)
-                end
-            end
-        end
-    end
-    return oldNamecall(self, ...)
-end)
+State.onReadyChanged = function(fn) return subscribe("ReadyChanged", fn) end
+State.onHashChanged = function(fn) return subscribe("HashChanged", fn) end
+State.onSIDChanged = function(fn) return subscribe("SIDChanged", fn) end
+State.onKeyChanged = function(fn) return subscribe("KeyChanged", fn) end
+State.onEventChanged = function(fn) return subscribe("EventChanged", fn) end
+State.onPathChanged = function(fn) return subscribe("PathChanged", fn) end
+State.onAnyChanged = function(fn) return subscribe("AllChanged", fn) end
 
-if ParryAttempt then
-    pcall(function()
-        local raw = ParryAttempt.FireServer
-        local hooked
-        hooked = hookfunction(raw, function(self, ...)
-            if rawequal(self, ParryAttempt) and not State._oursFire then
-                local args = table.pack(...)
-                local a1, a2, a3 = args[1], args[2], args[3]
-                if isUUID(a1) and isCandidateSID(a2) and type(a3) == "string" and #a3 >= 4 then
-                    if not State.Ready then
-                        pcall(harvest, self, a1, a2, a3)
-                    end
-                    if State.Ready and type(a3) == "string" and #a3 >= 4 then
-                        local tsNow = tostring(math.floor(workspace:GetServerTimeNow() * 100))
-                        local candidate = recoverKey(a3, tsNow)
-                        if candidate and #candidate >= 4 and candidate ~= State.XOR_KEY then
-                            State._pendingKeySwap = { key = candidate, at = os.clock() }
-                        end
-                    end
-                end
-            end
-            return hooked(self, ...)
-        end)
-    end)
+State.whenReady = function(fn)
+    if State.Destroyed then return end
+    if State.Ready then task.spawn(fn) else table.insert(State._waiters, fn) end
 end
 
-task.spawn(function()
-    if not getconnections or not debug.getupvalue or not ParryButtonPress then return end
-    for _ = 1, 8 do
-        if State.Ready then break end
-        local seen = {}
-        local function absorb(s)
-            if not State.BAC_HASH and isUUID(s) then State.BAC_HASH = s end
-            if not State.SESSION_ID and isCandidateSID(s) then State.SESSION_ID = s end
-            if not State.XOR_KEY and isKeyString(s) then State.XOR_KEY = s end
-            if not State.REMOTE_PATH and isHex64(s) then State.REMOTE_PATH = s end
-        end
-        local function walk(fn, depth)
-            if type(fn) ~= "function" or depth > 12 or seen[fn] then return end
-            seen[fn] = true
-            for i = 1, 300 do
-                local ok, _, uv = pcall(debug.getupvalue, fn, i)
-                if not ok or uv == nil then break end
-                if type(uv) == "string" then absorb(uv)
-                elseif type(uv) == "table" then
-                    if not seen[uv] then
-                        seen[uv] = true
-                        for _, v in pairs(uv) do
-                            if type(v) == "string" then absorb(v) end
-                        end
-                    end
-                elseif type(uv) == "function" then walk(uv, depth + 1)
-                elseif typeof(uv) == "Instance" and uv:IsA("RemoteEvent") then
-                    if not State.Event and uv.Name:match("^RE/%x+$") then
-                        State.Event = uv
-                        State.REMOTE_PATH = uv.Name:gsub("^RE/", "")
-                    end
-                end
-            end
-        end
-        local ok, conns = pcall(getconnections, ParryButtonPress.Event)
-        if ok and conns then
-            for _, c in ipairs(conns) do
-                if c.Function then walk(c.Function, 0) end
-            end
-        end
-        if State.BAC_HASH and State.SESSION_ID and State.XOR_KEY and State.Event then
-            fireWaiters()
-            break
-        end
-        task.wait(1)
+State.PrepareDestroy = function() State.Destroyed = true end
+State.Destroy = function()
+    State.Destroyed = true
+    State.Ready = false
+    State.BAC_HASH = nil
+    State.SESSION_ID = nil
+    State.XOR_KEY = nil
+    table.clear(State._waiters)
+    for _, list in pairs(Signals) do
+        for _, sub in ipairs(list) do sub.alive = false end
+        table.clear(list)
     end
-end)
+end
 
-task.spawn(function()
-    local function tryHookNetRemote(remote)
-        if not remote then return false end
-        pcall(function()
-            remote.OnClientEvent:Connect(function(ball, vel)
-                if ball and typeof(vel) == "Vector3" then
-                    serverVelCache[ball] = vel
-                    serverVelAt[ball] = os.clock()
-                end
-            end)
-        end)
-        return true
-    end
-
-    local function findNetRemote()
-        for _, desc in ipairs(ReplicatedStorage:GetDescendants()) do
-            if desc:IsA("UnreliableRemoteEvent") then
-                local n = desc.Name
-                local lower = n:lower()
-                if lower:find("replicateballposition") or (lower:find("ball") and lower:find("replicate")) then
-                    return desc
-                end
-            end
-        end
-        return nil
-    end
-
-    local remote = findNetRemote()
-    if remote then
-        tryHookNetRemote(remote)
-        return
-    end
-end)
-
-task.spawn(function()
-    if State.Ready then return end
-    if not getconnections then return end
-    if not ParryAttempt then return end
-    local ok, conns = pcall(getconnections, ParryAttempt.OnClientEvent)
-    if not ok or not conns then return end
-    for _, c in ipairs(conns) do
-        if c.Function then
-            local seen = {}
-            local function walk(fn, depth)
-                if type(fn) ~= "function" or depth > 10 or seen[fn] then return end
-                seen[fn] = true
-                for i = 1, 200 do
-                    local ok2, _, uv = pcall(debug.getupvalue, fn, i)
-                    if not ok2 or uv == nil then break end
-                    if type(uv) == "string" then
-                        if not State.BAC_HASH and isUUID(uv) then State.BAC_HASH = uv end
-                        if not State.SESSION_ID and isCandidateSID(uv) then State.SESSION_ID = uv end
-                        if not State.XOR_KEY and isKeyString(uv) then State.XOR_KEY = uv end
-                        if not State.REMOTE_PATH and isHex64(uv) then State.REMOTE_PATH = uv end
-                    elseif type(uv) == "table" then
-                        for _, v in pairs(uv) do
-                            if type(v) == "string" then
-                                if not State.BAC_HASH and isUUID(v) then State.BAC_HASH = v end
-                                if not State.SESSION_ID and isCandidateSID(v) then State.SESSION_ID = v end
-                                if not State.XOR_KEY and isKeyString(v) then State.XOR_KEY = v end
-                            end
-                        end
-                    elseif type(uv) == "function" then
-                        walk(uv, depth + 1)
-                    end
-                end
-            end
-            walk(c.Function, 0)
-        end
-        if State.BAC_HASH and State.SESSION_ID and State.XOR_KEY then break end
-    end
-    if not State.Event then State.Event = ParryAttempt end
-    if State.BAC_HASH and State.SESSION_ID and State.XOR_KEY and State.Event then
-        fireWaiters()
-    end
-end)
-
-task.spawn(function()
-    local remotes = ReplicatedStorage:WaitForChild("Remotes", 15)
-    local parryRemote = remotes and remotes:FindFirstChild("ConfidenceParried")
-    if not parryRemote then return end
-    parryRemote.OnClientEvent:Connect(function(ball)
-        if ball and serverVelCache[ball] then
-            serverVelAt[ball] = os.clock()
-        end
-    end)
-end)
-
+env.ParryHarvester = State
 return State
