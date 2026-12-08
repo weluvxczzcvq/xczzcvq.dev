@@ -1,6 +1,5 @@
 local env = typeof(getgenv) == "function" and getgenv() or _G
-
-if env.ParryHarvester then
+if env and env.ParryHarvester then
     if not env.ParryHarvester.Destroyed and env.ParryHarvester.Destroy then
         print("[Thomazz] Cleaning up old harvester")
         env.ParryHarvester.Destroy()
@@ -11,7 +10,7 @@ local Players           = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local LocalPlayer       = Players.LocalPlayer
 
-local Remotes           = ReplicatedStorage:WaitForChild("Remotes", 60)
+local Remotes           = ReplicatedStorage:WaitForChild("Remotes")
 local ParryAttempt      = Remotes and Remotes:WaitForChild("ParryAttempt", 60)
 
 local serverVelCache = setmetatable({}, { __mode = "k" })
@@ -75,10 +74,6 @@ local function isCandidateSID(s)
     if type(s) ~= "string" or #s < 4 or #s > 16 or not s:match("^[%w_%-]+$") or s:match("^%d+$") then return false end
     if s == "Base Sword" or s == "Single" or s == "RightHand" or s == "LeftHand" or s == "Settings" then return false end
     return true
-end
-
-local function isHex64(s) 
-    return type(s) == "string" and #s == 64 and s:match("^%x+$") 
 end
 
 local function isKeyString(s) 
@@ -182,6 +177,32 @@ State.onAnyChanged = function(fn) return subscribe("AllChanged", fn) end
 State.whenReady = function(fn)
     if State.Destroyed then return end
     if State.Ready then task.spawn(fn) else table.insert(State._waiters, fn) end
+end
+
+State.encodeArg3 = function(key, jitterTicks)
+    local ticks = math.floor(workspace:GetServerTimeNow() * 100) + (jitterTicks or 0)
+    local ts = tostring(ticks)
+    local klen = #key
+    local out = {}
+    for j = 1, #ts do
+        out[j] = string.char(bit32.bxor((string.byte(ts, j) + j) % 256, string.byte(key, (j - 1) % klen + 1)))
+    end
+    return table.concat(out)
+end
+
+State.recoverKey = function(cipher, ts_str)
+    local key = {}
+    for j = 1, #ts_str do
+        key[j] = string.char(bit32.bxor(string.byte(cipher, j), (string.byte(ts_str, j) + j) % 256))
+    end
+    return table.concat(key)
+end
+
+State.getServerVelocity = function(ball)
+    if not ball or State.Destroyed then return nil end
+    local at = serverVelAt[ball]
+    if not at or (os.clock() - at) > 0.20 then return nil end
+    return serverVelCache[ball]
 end
 
 State.PrepareDestroy = function() State.Destroyed = true end
