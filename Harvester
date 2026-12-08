@@ -1,5 +1,6 @@
 local env = typeof(getgenv) == "function" and getgenv() or _G
-if env and env.ParryHarvester then
+
+if env.ParryHarvester then
     if not env.ParryHarvester.Destroyed and env.ParryHarvester.Destroy then
         print("[Thomazz] Cleaning up old harvester")
         env.ParryHarvester.Destroy()
@@ -10,7 +11,7 @@ local Players           = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local LocalPlayer       = Players.LocalPlayer
 
-local Remotes           = ReplicatedStorage:WaitForChild("Remotes")
+local Remotes           = ReplicatedStorage:WaitForChild("Remotes", 60)
 local ParryAttempt      = Remotes and Remotes:WaitForChild("ParryAttempt", 60)
 
 local serverVelCache = setmetatable({}, { __mode = "k" })
