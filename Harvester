@@ -1,3 +1,4 @@
+-- HARVESTER
 local env = typeof(getgenv) == "function" and getgenv() or _G
 if env and env.ParryHarvester then
     if not env.ParryHarvester.Destroyed and env.ParryHarvester.Destroy then
@@ -49,6 +50,10 @@ local function setField(field, signalList, value)
     local old = State[field]
     if old == value then return false end
     State[field] = value
+    if field == "BAC_HASH" then print("[Harvester] HASH FOUND:", value) end
+    if field == "SESSION_ID" then print("[Harvester] SID FOUND:", value) end
+    if field == "XOR_KEY" then print("[Harvester] KEY FOUND:", value) end
+    if field == "Ready" then print("[Harvester] READY!") end
     emit(signalList, field, old, value)
     return true
 end
@@ -107,7 +112,6 @@ local function extractViaGC()
     end
 end
 
--- SAFE HOOK: Restored __namecall with good-catch guard
 local inNamecall = false
 local oldNamecall
 oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
@@ -126,6 +130,9 @@ oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
     pcall(function()
         if typeof(self) == "Instance" and rawequal(self, ParryAttempt) and not State._oursFire then
             local a1, a2, a3 = args[1], args[2], args[3]
+            if a3 and type(a3) == "buffer" then
+                a3 = buffer.tostring(a3)
+            end
             if isUUID(a1) and isCandidateSID(a2) and type(a3) == "string" and #a3 >= 4 then
                 if not State.BAC_HASH then setField("BAC_HASH", "HashChanged", a1) end
                 if not State.SESSION_ID then setField("SESSION_ID", "SIDChanged", a2) end
@@ -171,14 +178,6 @@ State.onAnyChanged = function(fn) return subscribe("AllChanged", fn) end
 State.whenReady = function(fn)
     if State.Destroyed then return end
     if State.Ready then task.spawn(fn) else table.insert(State._waiters, fn) end
-end
-
-State.recoverKey = function(cipher, ts_str)
-    local key = {}
-    for j = 1, #ts_str do
-        key[j] = string.char(bit32.bxor(string.byte(cipher, j), (string.byte(ts_str, j) + j) % 256))
-    end
-    return table.concat(key)
 end
 
 State.PrepareDestroy = function() State.Destroyed = true end
