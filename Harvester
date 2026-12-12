@@ -135,32 +135,51 @@ local function extractViaGC()
     end
 end
 
+-- SAFE HOOK: Only hooks ParryAttempt, no __namecall recursion
+local hookedRaw = nil
+local hookedWrapper = nil
+if ParryAttempt then
+    pcall(function()
+        local current = ParryAttempt.FireServer
+        if type(current) ~= "function" then return end
+        hookedRaw = current
+        hookedWrapper = function(self, ...)
+            local args = table.pack(...)
+            if State.Destroyed then return hookedRaw(self, table.unpack(args, 1, args.n)) end
+            
+            if rawequal(self, ParryAttempt) and not State._oursFire then
+                local a1, a2, a3 = args[1], args[2], args[3]
+                if isUUID(a1) and isCandidateSID(a2) and type(a3) == "string" and #a3 >= 4 then
+                    if not State.BAC_HASH then setField("BAC_HASH", "HashChanged", a1) end
+                    if not State.SESSION_ID then setField("SESSION_ID", "SIDChanged", a2) end
+                    
+                    -- Decrypt the key from the manual swing
+                    if not State.XOR_KEY then
+                        local ts = tostring(math.floor(workspace:GetServerTimeNow() * 100))
+                        local key = {}
+                        for j = 1, #ts do
+                            key[j] = string.char(bit32.bxor(string.byte(a3, j), (string.byte(ts, j) + j) % 256))
+                        end
+                        local k = table.concat(key)
+                        if #k >= 4 then
+                            setField("XOR_KEY", "KeyChanged", k)
+                        end
+                    end
+                    fireWaiters()
+                end
+            end
+            return hookedRaw(self, table.unpack(args, 1, args.n))
+        end
+        pcall(hookfunction, hookedRaw, hookedWrapper)
+    end)
+end
+
 local function initHarvester()
     if type(_G.BAC_HASH) == "string" and isUUID(_G.BAC_HASH) and _G.BAC_HASH ~= _G.BAC_FAKE_1 and _G.BAC_HASH ~= _G.BAC_FAKE_2 then
         setField("BAC_HASH", "HashChanged", _G.BAC_HASH)
     end
-
     extractViaGC()
-
-    if not State.BAC_HASH or not State.SESSION_ID or not State.XOR_KEY then
-        task.spawn(function()
-            for _ = 1, 60 do
-                task.wait(0.5)
-                if State.Destroyed then break end
-                if State.BAC_HASH and State.SESSION_ID and State.XOR_KEY then break end
-                if type(_G.BAC_HASH) == "string" then
-                    setField("BAC_HASH", "HashChanged", _G.BAC_HASH)
-                end
-                extractViaGC()
-            end
-            fireWaiters()
-        end)
-    end
-
-    if ParryAttempt then
-        setField("Event", "EventChanged", ParryAttempt)
-    end
-
+    if ParryAttempt then setField("Event", "EventChanged", ParryAttempt) end
     fireWaiters()
 end
 
@@ -198,16 +217,12 @@ State.recoverKey = function(cipher, ts_str)
     return table.concat(key)
 end
 
-State.getServerVelocity = function(ball)
-    if not ball or State.Destroyed then return nil end
-    local at = serverVelAt[ball]
-    if not at or (os.clock() - at) > 0.20 then return nil end
-    return serverVelCache[ball]
-end
-
 State.PrepareDestroy = function() State.Destroyed = true end
 State.Destroy = function()
     State.Destroyed = true
+    if hookedRaw and hookedWrapper and hookfunction then
+        pcall(hookfunction, hookedWrapper, hookedRaw)
+    end
     State.Ready = false
     State.BAC_HASH = nil
     State.SESSION_ID = nil
