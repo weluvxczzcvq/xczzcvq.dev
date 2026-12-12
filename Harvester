@@ -13,18 +13,14 @@ local LocalPlayer       = Players.LocalPlayer
 local Remotes           = ReplicatedStorage:WaitForChild("Remotes")
 local ParryAttempt      = Remotes and Remotes:WaitForChild("ParryAttempt", 60)
 
-local serverVelCache = setmetatable({}, { __mode = "k" })
-local serverVelAt    = setmetatable({}, { __mode = "k" })
-
 local Signals = {
     ReadyChanged = {}, HashChanged = {}, SIDChanged = {}, KeyChanged = {},
-    EventChanged = {}, PathChanged = {}, AllChanged = {},
+    EventChanged = {}, AllChanged = {},
 }
 
 local State = {
-    BAC_HASH = nil, SESSION_ID = nil, REMOTE_PATH = nil, Event = nil, XOR_KEY = nil,
-    Ready = false, Destroyed = false, _waiters = {}, _oursFire = false, _sniffCount = 0,
-    _pendingKeySwap = nil, _PRY = nil,
+    BAC_HASH = nil, SESSION_ID = nil, Event = nil, XOR_KEY = nil,
+    Ready = false, Destroyed = false, _waiters = {},
 }
 
 local function emit(signalList, name, oldValue, newValue)
@@ -44,7 +40,6 @@ end
 local function subscribe(signalList, fn)
     if State.Destroyed or type(fn) ~= "function" then return function() end end
     local list = Signals[signalList]
-    if not list then return function() end end
     local sub = { fn = fn, alive = true }
     list[#list + 1] = sub
     return function() sub.alive = false end
@@ -76,20 +71,6 @@ local function isCandidateSID(s)
     return true
 end
 
-local function isKeyString(s) 
-    if type(s) ~= "string" or #s < 8 or #s > 64 then return false end
-    if s == "PLAYTIME AWARDS" or string.find(s, "Settings", 1, true) then return false end
-    local hasNonPrintable = false
-    for i = 1, #s do
-        local byte = string.byte(s, i)
-        if byte < 32 or byte > 126 then
-            hasNonPrintable = true
-            break
-        end
-    end
-    return hasNonPrintable or string.find(s, "TIME", 1, true) ~= nil
-end
-
 local function extractViaGC()
     if not getgc then return end
     local seen = {}
@@ -99,18 +80,10 @@ local function extractViaGC()
         seen[obj] = true
         
         if type(obj) == "table" then
-            local okP, vP = pcall(rawget, obj, "P")
-            local okGz, vGz = pcall(rawget, obj, "gz")
-            local okB, vB = pcall(rawget, obj, "b")
-            if okP and okGz and okB and vP and vGz and vB then
-                pcall(function() State._PRY = obj end)
-            end
-            
             for k, v in pairs(obj) do
                 if type(v) == "string" then
                     if not State.BAC_HASH and isUUID(v) and v ~= _G.BAC_FAKE_1 and v ~= _G.BAC_FAKE_2 then setField("BAC_HASH", "HashChanged", v) end
                     if not State.SESSION_ID and isCandidateSID(v) then setField("SESSION_ID", "SIDChanged", v) end
-                    if not State.XOR_KEY and isKeyString(v) then setField("XOR_KEY", "KeyChanged", v) end
                 elseif type(v) == "table" or type(v) == "function" then
                     walk(v, depth + 1)
                 end
@@ -122,7 +95,6 @@ local function extractViaGC()
                 if type(uv) == "string" then
                     if not State.BAC_HASH and isUUID(uv) and uv ~= _G.BAC_FAKE_1 and uv ~= _G.BAC_FAKE_2 then setField("BAC_HASH", "HashChanged", uv) end
                     if not State.SESSION_ID and isCandidateSID(uv) then setField("SESSION_ID", "SIDChanged", uv) end
-                    if not State.XOR_KEY and isKeyString(uv) then setField("XOR_KEY", "KeyChanged", uv) end
                 end
             end
         end
@@ -131,11 +103,11 @@ local function extractViaGC()
     local gc = getgc(true)
     for _, obj in ipairs(gc) do
         pcall(walk, obj, 0)
-        if State.BAC_HASH and State.XOR_KEY and State.SESSION_ID then break end
+        if State.BAC_HASH and State.SESSION_ID then break end
     end
 end
 
--- SAFE HOOK: Only hooks ParryAttempt, no __namecall recursion
+-- SAFE HOOK: Captures key from the new buffer/parry packet
 local hookedRaw = nil
 local hookedWrapper = nil
 if ParryAttempt then
@@ -178,30 +150,11 @@ local function initHarvester()
     if type(_G.BAC_HASH) == "string" and isUUID(_G.BAC_HASH) and _G.BAC_HASH ~= _G.BAC_FAKE_1 and _G.BAC_HASH ~= _G.BAC_FAKE_2 then
         setField("BAC_HASH", "HashChanged", _G.BAC_HASH)
     end
-
     extractViaGC()
-
-    if ParryAttempt then
-        setField("Event", "EventChanged", ParryAttempt)
-    end
-
-    if not State.BAC_HASH or not State.SESSION_ID or not State.XOR_KEY then
-        task.spawn(function()
-            for _ = 1, 60 do
-                task.wait(0.5)
-                if State.Destroyed then break end
-                if State.BAC_HASH and State.SESSION_ID and State.XOR_KEY then break end
-                if type(_G.BAC_HASH) == "string" then
-                    setField("BAC_HASH", "HashChanged", _G.BAC_HASH)
-                end
-                extractViaGC()
-            end
-            fireWaiters()
-        end)
-    end
-
+    if ParryAttempt then setField("Event", "EventChanged", ParryAttempt) end
     fireWaiters()
 end
+
 initHarvester()
 
 State.onReadyChanged = function(fn) return subscribe("ReadyChanged", fn) end
@@ -209,23 +162,11 @@ State.onHashChanged = function(fn) return subscribe("HashChanged", fn) end
 State.onSIDChanged = function(fn) return subscribe("SIDChanged", fn) end
 State.onKeyChanged = function(fn) return subscribe("KeyChanged", fn) end
 State.onEventChanged = function(fn) return subscribe("EventChanged", fn) end
-State.onPathChanged = function(fn) return subscribe("PathChanged", fn) end
 State.onAnyChanged = function(fn) return subscribe("AllChanged", fn) end
 
 State.whenReady = function(fn)
     if State.Destroyed then return end
     if State.Ready then task.spawn(fn) else table.insert(State._waiters, fn) end
-end
-
-State.encodeArg3 = function(key, jitterTicks)
-    local ticks = math.floor(workspace:GetServerTimeNow() * 100) + (jitterTicks or 0)
-    local ts = tostring(ticks)
-    local klen = #key
-    local out = {}
-    for j = 1, #ts do
-        out[j] = string.char(bit32.bxor((string.byte(ts, j) + j) % 256, string.byte(key, (j - 1) % klen + 1)))
-    end
-    return table.concat(out)
 end
 
 State.recoverKey = function(cipher, ts_str)
